@@ -4,13 +4,13 @@ A FastAPI-based internal service designed to provide unified order tracking acro
 
 ## Project Overview
 
-This service exposes clean REST endpoints for order lifecycle management, concurrent courier tracking aggregation, signed webhooks, and end-to-end request observability.
+Adds strict Pydantic v2 schemas (`Address`, `OrderItem`, `OrderCreate`) validating customer mobile numbers, 6-digit Indian PIN codes, SKU line items, and PREPAID vs COD payment totals.
 
 ## Technology Stack
 
 - Python 3.11+
 - FastAPI & Uvicorn
-- Pydantic
+- Pydantic v2
 - Ruff, Black, Mypy
 
 ## Project Structure
@@ -24,7 +24,8 @@ order-tracking-api-ashish/
 └── src/
     └── tracking_api/
         ├── __init__.py
-        └── main.py
+        ├── main.py
+        └── models.py
 ```
 
 ## Setup Instructions
@@ -63,30 +64,35 @@ uvicorn tracking_api.main:app --host 127.0.0.1 --port 8000 --reload
 - **OpenAPI Schema:** `http://127.0.0.1:8000/openapi.json`
 
 
-## API Endpoints & Swagger Sample
-
-| Method | Endpoint | Auth | Description |
-|---|---|---|---|
-| `GET` | `/health` | Public | Verify service liveness and API version |
-
-### `GET /health`
-
-Open `http://127.0.0.1:8000/docs`, expand **`GET /health`**, click **Try it out** -> **Execute**.
+## Swagger Payload Preview (`OrderCreate` in `src/tracking_api/models.py`)
 
 ```json
 {
-  "status": "ok",
-  "version": "0.1.0"
+  "customer_name": "Aarav Sharma",
+  "phone": "9876543210",
+  "address": {
+    "line1": "42 MG Road, Indiranagar",
+    "city": "Bengaluru",
+    "pincode": "560038"
+  },
+  "items": [
+    {
+      "sku": "BOOK-FASTAPI-01",
+      "qty": 2,
+      "unit_price": "499.50"
+    }
+  ],
+  "payment_mode": "COD",
+  "cod_amount": "999.00"
 }
 ```
 
 ## Current Milestone
 
-### M1 - Minimal FastAPI Service
+### M2 - Pydantic Models and Validation
 
-- Bootstrapped `src/tracking_api/main.py` FastAPI application.
-- Implemented `GET /health` liveness endpoint.
-- Configured `pyproject.toml` with Black, Ruff, and strict Mypy.
+- Added `Address`, `OrderItem`, and `OrderCreate` schemas in `src/tracking_api/models.py`.
+- Implemented cross-field `@model_validator` verifying `COD` totals and rejecting `cod_amount` on `PREPAID` orders.
 
 ## Code Quality Checks
 
