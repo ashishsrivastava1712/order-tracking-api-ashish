@@ -1,15 +1,15 @@
 """
-Milestone: M2 - Pydantic Models and Validation
+Milestone: M3 - Order Endpoints
 Author: Ashish Srivastava
 Date: 2026-12-12
 
-Defines strict Pydantic v2 schemas (`Address`, `OrderItem`, `OrderCreate`)
-acting as the API's validation boundary before business logic runs.
+Defines all request, response, tracking, and webhook Pydantic schemas (`OrderCreate`,
+`OrderSummary`, `OrderResponse`, `TrackingResponse`, `WebhookEvent`).
 
-Inheriting from Pydantic `BaseModel` instructs FastAPI to parse incoming JSON,
-enforce `Field(...)` constraints, convert decimal strings into exact `Decimal`
-values, and reject invalid mobile numbers, PIN codes, or mismatched COD totals
-with structured HTTP `422` errors before touching services or storage.
+Separating input schemas from output schemas (`OrderSummary` for lists vs full
+`OrderResponse` for detail lookups) keeps response shapes predictable, prevents
+internal fields like `shipment_in_transit` from leaking, and aligns `OrderStatus`
+literals cleanly across orders and webhooks.
 """
 
 from decimal import Decimal
@@ -17,31 +17,39 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+# Canonical order lifecycle states shared across order responses and webhooks.
+OrderStatus = Literal[
+    "CREATED",
+    "CANCELLED",
+    "SHIPPED",
+    "IN_TRANSIT",
+    "OUT_FOR_DELIVERY",
+    "DELIVERED",
+    "FAILED",
+]
+
 
 class Address(BaseModel):
-    """Customer delivery address schema referenced inside `OrderCreate` (`models.py`).
+    """Customer delivery address schema referenced inside `OrderCreate` and `OrderResponse`.
 
-      - Validates `line1` length, `city` length, and 6-digit Indian `pincode` regex.
+    - Enforces `line1`, `city`, and 6-digit Indian `pincode` validation rules.
 
 
-      - Grouping address fields into a reusable nested sub-model keeps `OrderCreate`
-    clean and lets Swagger UI display an explicit nested `address` JSON structure.
+    - Prevents repeating validation rules and keeps nested JSON output uniform.
     """
 
     line1: str = Field(min_length=3, max_length=120)
     city: str = Field(min_length=2)
-    # Regex ensures an Indian 6-digit PIN code that does not start with `0`.
     pincode: str = Field(pattern=r"^[1-9][0-9]{5}$")
 
 
 class OrderItem(BaseModel):
-    """Single SKU line item schema referenced inside `OrderCreate.items` (`models.py`).
+    """Product line item schema used by `OrderCreate` and `OrderResponse` (`models.py`).
 
-      - Validates SKU non-empty text, quantity bounds (`1..20`), and currency price.
+    - Validates `sku`, `qty` (`1..20`), and exact 2-decimal `unit_price`.
 
 
-      - Using `Decimal` instead of `float` avoids binary floating-point rounding bugs
-    (like `0.1 + 0.2 == 0.30000000000000004`) when summing order totals.
+    - Guarantees positive quantities and exact `Decimal` monetary calculations.
     """
 
     sku: str = Field(min_length=1)
@@ -50,35 +58,27 @@ class OrderItem(BaseModel):
 
 
 class OrderCreate(BaseModel):
-    """Request body schema used by `POST /v1/orders` to validate new orders.
+    """Request schema for `POST /v1/orders` validating customer, items, and payment.
 
-      - Combines customer identity, nested `Address` (`models.py`), `list[OrderItem]`
-    (`models.py`), payment mode (`Literal["PREPAID", "COD"]`), and optional `cod_amount`.
+      - Parses incoming order JSON, validates nested `Address` and `OrderItem`
+    models from `models.py`, and verifies COD totals via `@model_validator`.
 
 
-      - Enforces cross-field business invariants at the API boundary so the service
-    and repository layers only ever receive mathematically valid orders.
+      - Centralizes order input contracts so route handlers never parse raw dicts.
     """
 
     customer_name: str = Field(min_length=2, max_length=60)
-    # Regex validates 10-digit Indian mobile numbers starting with 6, 7, 8, or 9.
     phone: str = Field(pattern=r"^[6-9][0-9]{9}$")
-    # Refers to `Address` schema defined above in `models.py`.
+    # Uses nested `Address` model from `models.py`.
     address: Address
-    # Refers to `OrderItem` schema defined above in `models.py` (at least 1 item).
+    # Uses nested `OrderItem` model from `models.py`.
     items: list[OrderItem] = Field(min_length=1)
-    # `Literal` restricts input strictly to exact allowed string constants.
     payment_mode: Literal["PREPAID", "COD"]
     cod_amount: Decimal | None = None
 
     @model_validator(mode="after")
     def validate_payment(self) -> "OrderCreate":
-        """Cross-field validator executed after individual field checks succeed.
-
-
-              - Runs on the populated `self` instance so multiple fields (`items`,
-        `payment_mode`, and `cod_amount`) can be validated together consistently.
-        """
+        """Verify COD amount matches item total, and reject COD on PREPAID orders."""
         total = sum(
             (item.qty * item.unit_price for item in self.items),
             Decimal("0.00"),
@@ -93,3 +93,40 @@ class OrderCreate(BaseModel):
             raise ValueError("COD amount must not be provided for PREPAID orders.")
 
         return self
+
+
+class OrderSummary(BaseModel):
+    """Compact public response model returned by `POST /v1/orders` and `GET /v1/orders`.
+
+      - Exposes only `order_id`, `status` (`OrderStatus`), and computed `total`.
+
+
+      - List endpoints stay lightweight and avoid leaking internal fields like
+    `shipment_in_transit` or redundant payload details across large result sets.
+    """
+
+    order_id: str
+    status: OrderStatus
+    total: Decimal
+
+
+class OrderResponse(BaseModel):
+    """Detailed public response model returned by `GET /v1/orders/{order_id}`.
+
+      - Serializes full customer, `Address`, `OrderItem` list, payment details,
+    `status` (`OrderStatus` from `models.py`), and `total`.
+
+
+      - Separates the internal `StoredOrder` dataclass (`repository.py`) from the
+    public API response contract and populates complete Swagger UI schemas.
+    """
+
+    order_id: str
+    customer_name: str
+    phone: str
+    address: Address
+    items: list[OrderItem]
+    payment_mode: Literal["PREPAID", "COD"]
+    cod_amount: Decimal | None
+    status: OrderStatus
+    total: Decimal
