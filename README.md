@@ -4,13 +4,13 @@ A FastAPI-based internal service designed to provide unified order tracking acro
 
 ## Project Overview
 
-Implements in-memory order management endpoints (`/v1/orders`) backed by `InMemoryOrderRepository` and Pydantic `OrderSummary` / `OrderResponse` schemas.
+Adds typed environment settings (`config.py`), `OrderService` layering (`services.py`), `X-API-Key` security (`deps.py`).
 
 ## Technology Stack
 
 - Python 3.11+
 - FastAPI & Uvicorn
-- Pydantic v2
+- Pydantic & `pydantic-settings`
 - Ruff, Black, Mypy
 
 ## Project Structure
@@ -24,9 +24,12 @@ order-tracking-api-ashish/
 └── src/
     └── tracking_api/
         ├── __init__.py
+        ├── config.py
+        ├── deps.py
         ├── main.py
         ├── models.py
-        └── repository.py
+        ├── repository.py
+        └── services.py
 ```
 
 ## Setup Instructions
@@ -52,6 +55,13 @@ python -m pip install --upgrade pip
 pip install -r requirements-dev.txt
 ```
 
+
+### Configure `.env`
+
+```powershell
+Copy-Item .env.example .env
+```
+
 ## Run the Application (Terminal 1)
 
 ```powershell
@@ -68,6 +78,7 @@ uvicorn tracking_api.main:app --host 127.0.0.1 --port 8000 --reload
 ### Swagger UI (`/docs`) Sample Payloads — Order Endpoints (Success + Error Inputs)
 
 1. Start the API and open **`http://127.0.0.1:8000/docs`**.
+2. Click **Authorize** (top-right lock icon), enter **`key-123`** in `X-API-Key`, and click **Authorize**.
 
 #### A. `POST /v1/orders` — Create Order
 
@@ -303,12 +314,12 @@ uvicorn tracking_api.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 
+
 ## Current Milestone
 
-### M3 - In-Memory Order Management Endpoints
+### M4 - Settings & API Key Security
 
-- Added `InMemoryOrderRepository` and `StoredOrder` in `src/tracking_api/repository.py`.
-- Wired `POST`, `GET`, list pagination, and `DELETE` endpoints in `src/tracking_api/main.py`.
+- Added `Settings`, `OrderService`, and `verify_api_key`.
 
 ## Code Quality Checks
 
