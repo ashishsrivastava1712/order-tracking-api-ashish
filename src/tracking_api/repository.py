@@ -1,32 +1,32 @@
 """
-Milestone: M3 - Order Endpoints
+Milestone: M5 - Domain Exceptions
 Author: Ashish Srivastava
-Date: 2026-12-12
+Date: 2026-12-13
 
-Manages in-memory order storage (`StoredOrder` records inside `InMemoryOrderRepository`).
+Manages in-memory order persistence while enforcing domain rules with explicit
+exceptions (`OrderNotFound`, `InvalidOrderState`).
 
-Encapsulating storage lookups, sequential `ORD-1001` ID generation, filtering,
-pagination slicing, and cancellation state checks behind a dedicated repository
-keeps HTTP routes clean and lets us swap memory storage for a database later
-without changing endpoint handlers.
+Isolating storage mechanics and state-transition guards here ensures business
+logic stays decoupled from FastAPI HTTP codes, while `errors.py` translates each
+domain exception uniformly into HTTP `404` or `409`.
 """
 
 from dataclasses import dataclass
 from decimal import Decimal
 
+from tracking_api.errors import InvalidOrderState, OrderNotFound
 from tracking_api.models import OrderCreate, OrderStatus
 
 
 @dataclass
 class StoredOrder:
-    """Internal entity representing one persisted order inside repository memory.
+    """Internal entity representing one persisted order in memory.
 
-      - Combines the validated `OrderCreate` payload (`models.py`) with server-owned
-    metadata (`order_id`, `status`, `total`, `awb`, `shipment_in_transit`).
+      - Holds `OrderCreate` (`models.py`) data together with generated `order_id`,
+    mutable lifecycle `status` (`OrderStatus`), `total`, and `shipment_in_transit`.
 
 
-      - `@dataclass` removes `__init__`/`__repr__` boilerplate and keeps internal
-    mutable persistence state strictly separate from public Pydantic API DTOs.
+      - Keeps internal storage fields clean and separate from external Pydantic API models.
     """
 
     order_id: str
@@ -37,37 +37,31 @@ class StoredOrder:
     shipment_in_transit: bool = False
 
     def __post_init__(self) -> None:
-        """Lifecycle hook run after `__init__` to default `awb` to `order_id`."""
+        """Default air-waybill (`awb`) to `order_id` automatically after construction."""
         if not self.awb:
             self.awb = self.order_id
 
 
 class InMemoryOrderRepository:
-    """Repository class managing order storage, lookup, listing, and cancellation.
+    """In-memory order repository raising domain-specific exceptions (`errors.py`).
 
-      - Stores `StoredOrder` objects in an in-memory dictionary keyed by `order_id`
-    and handles creation, filtering, pagination, and cancellation state rules.
+      - Creates, retrieves, filters/paginates, and cancels orders while enforcing
+    domain rules (`OrderNotFound` on missing IDs, `InvalidOrderState` on conflicts).
 
 
-      - Follows the **Repository Pattern**: isolates data access mechanics from API
-    routes so replacing memory storage with PostgreSQL later affects one class.
+      - Decouples data storage and invariant enforcement from FastAPI HTTP routing.
     """
 
     def __init__(self) -> None:
-        """Initialize an empty order dictionary and starting ID counter (`1001`)."""
+        """Initialize an empty order storage map and sequential numeric counter."""
         self._orders: dict[str, StoredOrder] = {}
         self._next_order_number = 1001
 
     def create_order(self, order: OrderCreate) -> StoredOrder:
-        """Persist a validated `OrderCreate` (`models.py`) and compute authoritative total.
-
-        Parameters:
-        - `order`: Validated `OrderCreate` schema from `models.py`.
-        """
+        """Create and persist a new order from `OrderCreate` (`models.py`)."""
         order_id = f"ORD-{self._next_order_number}"
         self._next_order_number += 1
 
-        # Compute total on the server using exact `Decimal` arithmetic.
         total = sum(
             (item.qty * item.unit_price for item in order.items),
             Decimal("0.00"),
@@ -83,9 +77,9 @@ class InMemoryOrderRepository:
         return stored_order
 
     def get_order(self, order_id: str) -> StoredOrder:
-        """Retrieve `StoredOrder` by `order_id`, or raise `KeyError` if missing."""
+        """Retrieve `StoredOrder` by `order_id` or raise `OrderNotFound` (`404`)."""
         if order_id not in self._orders:
-            raise KeyError(f"Order {order_id} not found")
+            raise OrderNotFound(order_id)
         return self._orders[order_id]
 
     def list_orders(
@@ -94,13 +88,7 @@ class InMemoryOrderRepository:
         limit: int = 10,
         offset: int = 0,
     ) -> tuple[list[StoredOrder], int]:
-        """Return filtered/paginated orders alongside total match count (`X-Total-Count`).
-
-        Parameters:
-        - `status`: Optional order status string filter (`None` returns all).
-        - `limit`: Max page size (`1..100`).
-        - `offset`: Zero-based slice start index.
-        """
+        """Filter orders optionally by `status` and slice `[offset : offset + limit]`."""
         filtered_orders = list(self._orders.values())
         if status is not None:
             filtered_orders = [
@@ -112,8 +100,10 @@ class InMemoryOrderRepository:
         return paginated_orders, total_count
 
     def cancel_order(self, order_id: str) -> None:
-        """Cancel an order unless its shipment is currently marked in transit."""
+        """Cancel an eligible order or raise `InvalidOrderState` (`409`) if in transit."""
         order = self.get_order(order_id)
         if order.shipment_in_transit:
-            raise ValueError("Cannot cancel an order with a shipment in transit.")
+            raise InvalidOrderState(
+                "Cannot cancel an order with a shipment in transit."
+            )
         order.status = "CANCELLED"

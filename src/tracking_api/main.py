@@ -1,17 +1,18 @@
 """
-Milestone: M4 - Settings and API Key Security
+Milestone: M5 - Domain Exceptions
 Author: Ashish Srivastava
 Date: 2026-12-13
 
-Wires `verify_api_key` router security, `OrderService` dependency injection,
-and REST order endpoints while keeping `GET /health` publicly accessible.
+Acts as the thin HTTP routing layer delegating business rules to `OrderService`
+and converting domain errors centrally via `register_exception_handlers(app)`.
 """
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, FastAPI, Query, Response, status
 
 from tracking_api.deps import get_order_service, verify_api_key
+from tracking_api.errors import register_exception_handlers
 from tracking_api.models import OrderCreate, OrderResponse, OrderSummary
 from tracking_api.repository import StoredOrder
 from tracking_api.services import OrderService
@@ -22,7 +23,8 @@ app = FastAPI(
     version="0.1.0",
 )
 
-# Attaching `verify_api_key` on the router secures every `/v1/*` route in one place.
+register_exception_handlers(app)
+
 router = APIRouter(
     prefix="/v1",
     dependencies=[Depends(verify_api_key)],
@@ -30,7 +32,7 @@ router = APIRouter(
 
 
 def build_order_response(stored_order: StoredOrder) -> OrderResponse:
-    """Map an internal `StoredOrder` dataclass into `OrderResponse` (`models.py`)."""
+    """Map internal `StoredOrder` record into `OrderResponse` (`models.py`)."""
     return OrderResponse(
         order_id=stored_order.order_id,
         **stored_order.order.model_dump(),
@@ -55,13 +57,7 @@ async def create_order(
     response: Response,
     service: Annotated[OrderService, Depends(get_order_service)],
 ) -> OrderSummary:
-    """Create a new order validated via `OrderCreate` (`models.py`) -> `OrderSummary`.
-
-    Parameters:
-    - `order`: Request JSON validated by `OrderCreate` (`models.py`).
-    - `response`: FastAPI `Response` receiving `Location: /v1/orders/<id>`.
-    - `service`: Business facade injected via `Depends(get_order_service)`.
-    """
+    """Create a new order validated via `OrderCreate` (`models.py`) -> `OrderSummary`."""
     stored_order = service.create_order(order)
     response.headers["Location"] = f"/v1/orders/{stored_order.order_id}"
     return OrderSummary(
@@ -79,11 +75,8 @@ async def get_order(
     order_id: str,
     service: Annotated[OrderService, Depends(get_order_service)],
 ) -> OrderResponse:
-    """Fetch complete `OrderResponse` (`models.py`) details for `order_id`."""
-    try:
-        stored_order = service.get_order(order_id)
-    except KeyError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
+    """Retrieve complete `OrderResponse` (`models.py`); raises `OrderNotFound` (404)."""
+    stored_order = service.get_order(order_id)
     return build_order_response(stored_order)
 
 
@@ -98,7 +91,7 @@ async def list_orders(
     limit: Annotated[int, Query(ge=1, le=100)] = 10,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[OrderSummary]:
-    """List orders as `OrderSummary` (`models.py`) records with `X-Total-Count`."""
+    """List orders as `OrderSummary` (`models.py`) items with `X-Total-Count`."""
     orders, total_count = service.list_orders(
         status=status_filter,
         limit=limit,
@@ -120,13 +113,8 @@ async def cancel_order(
     order_id: str,
     service: Annotated[OrderService, Depends(get_order_service)],
 ) -> Response:
-    """Cancel an order (`204 No Content`) if not marked in transit (`409`)."""
-    try:
-        service.cancel_order(order_id)
-    except KeyError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+    """Cancel an order (`204`); raises `OrderNotFound` (404) or `InvalidOrderState` (409)."""
+    service.cancel_order(order_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
