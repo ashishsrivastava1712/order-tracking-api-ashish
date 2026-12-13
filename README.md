@@ -4,7 +4,7 @@ A FastAPI-based internal service designed to provide unified order tracking acro
 
 ## Project Overview
 
-Adds typed environment settings (`config.py`), `OrderService` layering (`services.py`), `X-API-Key` security (`deps.py`).
+Adds typed environment settings (`config.py`), `OrderService` layering (`services.py`), `X-API-Key` security (`deps.py`), and centralized domain exception handling (`errors.py`).
 
 ## Technology Stack
 
@@ -26,6 +26,7 @@ order-tracking-api-ashish/
         ├── __init__.py
         ├── config.py
         ├── deps.py
+        ├── errors.py
         ├── main.py
         ├── models.py
         ├── repository.py
@@ -314,12 +315,24 @@ uvicorn tracking_api.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 
+### Standardized Error Envelope (`M5` — `src/tracking_api/errors.py`)
+
+```json
+{
+  "error": {
+    "code": "ORDER_NOT_FOUND",
+    "message": "Order ORD-9999 not found",
+    "request_id": "req-a1b2c3d4"
+  }
+}
+```
+
 
 ## Current Milestone
 
-### M4 - Settings & API Key Security
+### M5 - Domain Exceptions & Centralized Error Handling
 
-- Added `Settings`, `OrderService`, and `verify_api_key`.
+- Added `OrderNotFound` (404), `InvalidOrderState` (409), validation formatter (422), and fallback (500) in `errors.py`.
 
 ## Code Quality Checks
 
