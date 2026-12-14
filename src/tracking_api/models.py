@@ -130,3 +130,51 @@ class OrderResponse(BaseModel):
     cod_amount: Decimal | None
     status: OrderStatus
     total: Decimal
+
+
+class TrackingResult(BaseModel):
+    """Response model for a single healthy courier tracking lookup (`models.py`).
+
+      - Holds normalized `courier` name, current shipment `status`, and `last_update`.
+
+
+      - Ensures every partner courier payload (SwiftKart, BluePost, DashLine) is
+    validated into a uniform response structure inside `TrackingResponse`.
+    """
+
+    courier: str
+    status: str
+    last_update: str
+
+
+class TrackingError(BaseModel):
+    """Error item model capturing an individual courier timeout or HTTP failure.
+
+      - Records which `courier` failed and the human-readable `reason`.
+
+
+      - Supports graceful degradation (partial results) so one down courier never
+    breaks tracking results from the other healthy couriers.
+    """
+
+    courier: str
+    reason: str
+
+
+class TrackingResponse(BaseModel):
+    """Aggregated response schema returned by `GET /v1/orders/{order_id}/tracking`.
+
+      - Bundles `order_id`, successful `results` (`list[TrackingResult]`), failed
+    `errors` (`list[TrackingError]`), and a `partial` boolean flag.
+
+
+      - Gives callers and Swagger UI a single predictable contract for multi-courier
+    fan-out results, clearly indicating whether data is complete or partial.
+    """
+
+    order_id: str
+    # Uses `TrackingResult` model defined above in `models.py`.
+    results: list[TrackingResult]
+    # Uses `TrackingError` model defined above in `models.py`.
+    errors: list[TrackingError]
+    partial: bool

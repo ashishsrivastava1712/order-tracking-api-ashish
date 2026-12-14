@@ -4,14 +4,7 @@ A FastAPI-based internal service designed to provide unified order tracking acro
 
 ## Project Overview
 
-Adds typed environment settings (`config.py`), `OrderService` layering (`services.py`), `X-API-Key` security (`deps.py`), and centralized domain exception handling (`errors.py`).
-
-## Technology Stack
-
-- Python 3.11+
-- FastAPI & Uvicorn
-- Pydantic & `pydantic-settings`
-- Ruff, Black, Mypy
+Implements **M6 (Async Courier Fan-out)**: lifespan-managed `httpx.AsyncClient`, `asyncio.Semaphore`, and fault-tolerant `asyncio.gather(..., return_exceptions=True)`.
 
 ## Project Structure
 
@@ -25,6 +18,7 @@ order-tracking-api-ashish/
     └── tracking_api/
         ├── __init__.py
         ├── config.py
+        ├── couriers.py
         ├── deps.py
         ├── errors.py
         ├── main.py
@@ -54,13 +48,6 @@ python -m venv .venv
 ```powershell
 python -m pip install --upgrade pip
 pip install -r requirements-dev.txt
-```
-
-
-### Configure `.env`
-
-```powershell
-Copy-Item .env.example .env
 ```
 
 ## Run the Application (Terminal 1)
@@ -315,14 +302,100 @@ uvicorn tracking_api.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 
-### Standardized Error Envelope (`M5` — `src/tracking_api/errors.py`)
+#### E. `GET /v1/orders/{order_id}/tracking` — Concurrent Multi-Courier Tracking
+
+Before testing this endpoint, start all 3 courier servers in separate PowerShell terminals:
+
+```powershell
+# Terminal 2 — SwiftKart (Port 8001)
+$env:COURIER_NAME="swiftkart"
+$env:COURIER_DELAY_SECONDS="0.6"
+$env:COURIER_FAILURE_RATE="0.0"
+python -m uvicorn fake_couriers.app:app --host 127.0.0.1 --port 8001
+
+# Terminal 3 — BluePost (Port 8002)
+$env:COURIER_NAME="bluepost"
+$env:COURIER_DELAY_SECONDS="0.6"
+$env:COURIER_FAILURE_RATE="0.0"
+python -m uvicorn fake_couriers.app:app --host 127.0.0.1 --port 8002
+
+# Terminal 4 — DashLine (Port 8003)
+$env:COURIER_NAME="dashline"
+$env:COURIER_DELAY_SECONDS="0.6"
+$env:COURIER_FAILURE_RATE="0.0"
+python -m uvicorn fake_couriers.app:app --host 127.0.0.1 --port 8003
+```
+
+Then create an order via `POST /v1/orders` (e.g. `ORD-1001`) before running this endpoint.
+
+- **Success Input (All 3 Couriers Healthy):**
+  - **Header:** `X-API-Key: key-123` | **Path Parameter:** `order_id` = `ORD-1001`
+  - **Success Output (`200 OK`, header `X-Partial-Result: false`):**
+
+```json
+{
+  "order_id": "ORD-1001",
+  "results": [
+    {
+      "courier": "swiftkart",
+      "status": "IN_TRANSIT",
+      "last_update": "2026-12-16T10:30:00+00:00"
+    },
+    {
+      "courier": "bluepost",
+      "status": "IN_TRANSIT",
+      "last_update": "2026-12-16T10:30:00+00:00"
+    },
+    {
+      "courier": "dashline",
+      "status": "IN_TRANSIT",
+      "last_update": "2026-12-16T10:30:00+00:00"
+    }
+  ],
+  "errors": [],
+  "partial": false
+}
+```
+
+- **Partial Failure Input (Courier Timeout or 503):**
+  - Stop Terminal 4 (DashLine `8003`) OR start it with `$env:COURIER_DELAY_SECONDS="3.0"` / `$env:COURIER_FAILURE_RATE="1.0"`, then call `GET /v1/orders/ORD-1001/tracking`.
+  - **Partial Output (`200 OK`, header `X-Partial-Result: true`):**
+
+```json
+{
+  "order_id": "ORD-1001",
+  "results": [
+    {
+      "courier": "swiftkart",
+      "status": "IN_TRANSIT",
+      "last_update": "2026-12-16T10:30:00+00:00"
+    },
+    {
+      "courier": "bluepost",
+      "status": "IN_TRANSIT",
+      "last_update": "2026-12-16T10:30:00+00:00"
+    }
+  ],
+  "errors": [
+    {
+      "courier": "dashline",
+      "reason": "timeout after 2.0s"
+    }
+  ],
+  "partial": true
+}
+```
+
+- **Failed Input (Order ID Does Not Exist):**
+  - **Path Parameter:** `order_id` = `ORD-9999`
+  - **Error Output (`404 Not Found`):**
 
 ```json
 {
   "error": {
     "code": "ORDER_NOT_FOUND",
     "message": "Order ORD-9999 not found",
-    "request_id": "req-a1b2c3d4"
+    "request_id": "req-395b844774f3"
   }
 }
 ```
@@ -330,9 +403,9 @@ uvicorn tracking_api.main:app --host 127.0.0.1 --port 8000 --reload
 
 ## Current Milestone
 
-### M5 - Domain Exceptions & Centralized Error Handling
+### M6 - Async Courier Fan-out with Timeout Handling
 
-- Added `OrderNotFound` (404), `InvalidOrderState` (409), validation formatter (422), and fallback (500) in `errors.py`.
+- Added `CourierGateway` (`src/tracking_api/couriers.py`) with `asyncio.gather` and per-courier timeouts.
 
 ## Code Quality Checks
 
