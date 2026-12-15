@@ -1,14 +1,10 @@
 """
-Milestone: M5 - Domain Exceptions
+Milestone: M8 - Signed Webhooks and Background Processing
 Author: Ashish Srivastava
-Date: 2026-12-13
+Date: 2026-12-15
 
-Manages in-memory order persistence while enforcing domain rules with explicit
-exceptions (`OrderNotFound`, `InvalidOrderState`).
-
-Isolating storage mechanics and state-transition guards here ensures business
-logic stays decoupled from FastAPI HTTP codes, while `errors.py` translates each
-domain exception uniformly into HTTP `404` or `409`.
+In-memory storage layer (`InMemoryOrderRepository`) holding orders, order ID
+generation (`ORD-1001`), webhook `event_id` deduplication, and state checks.
 """
 
 from dataclasses import dataclass
@@ -20,14 +16,7 @@ from tracking_api.models import OrderCreate, OrderStatus
 
 @dataclass
 class StoredOrder:
-    """Internal entity representing one persisted order in memory.
-
-      - Holds `OrderCreate` (`models.py`) data together with generated `order_id`,
-    mutable lifecycle `status` (`OrderStatus`), `total`, and `shipment_in_transit`.
-
-
-      - Keeps internal storage fields clean and separate from external Pydantic API models.
-    """
+    """Internal entity representing one persisted order in memory."""
 
     order_id: str
     order: OrderCreate
@@ -37,28 +26,22 @@ class StoredOrder:
     shipment_in_transit: bool = False
 
     def __post_init__(self) -> None:
-        """Default air-waybill (`awb`) to `order_id` automatically after construction."""
+        """Default `awb` to `order_id` so webhook lookups match order IDs cleanly."""
         if not self.awb:
             self.awb = self.order_id
 
 
 class InMemoryOrderRepository:
-    """In-memory order repository raising domain-specific exceptions (`errors.py`).
-
-      - Creates, retrieves, filters/paginates, and cancels orders while enforcing
-    domain rules (`OrderNotFound` on missing IDs, `InvalidOrderState` on conflicts).
-
-
-      - Decouples data storage and invariant enforcement from FastAPI HTTP routing.
-    """
+    """Dictionary-backed order store used through `OrderService` (`services.py`)."""
 
     def __init__(self) -> None:
-        """Initialize an empty order storage map and sequential numeric counter."""
+        """Initialize order storage, sequential order ID counter, and seen events."""
         self._orders: dict[str, StoredOrder] = {}
         self._next_order_number = 1001
+        self._processed_event_ids: set[str] = set()
 
     def create_order(self, order: OrderCreate) -> StoredOrder:
-        """Create and persist a new order from `OrderCreate` (`models.py`)."""
+        """Persist a new `OrderCreate` (`models.py`) record with status `CREATED`."""
         order_id = f"ORD-{self._next_order_number}"
         self._next_order_number += 1
 
@@ -66,7 +49,6 @@ class InMemoryOrderRepository:
             (item.qty * item.unit_price for item in order.items),
             Decimal("0.00"),
         )
-
         stored_order = StoredOrder(
             order_id=order_id,
             order=order,
@@ -77,7 +59,7 @@ class InMemoryOrderRepository:
         return stored_order
 
     def get_order(self, order_id: str) -> StoredOrder:
-        """Retrieve `StoredOrder` by `order_id` or raise `OrderNotFound` (`404`)."""
+        """Return `StoredOrder` by `order_id` or raise `OrderNotFound` (`404`)."""
         if order_id not in self._orders:
             raise OrderNotFound(order_id)
         return self._orders[order_id]
@@ -88,22 +70,42 @@ class InMemoryOrderRepository:
         limit: int = 10,
         offset: int = 0,
     ) -> tuple[list[StoredOrder], int]:
-        """Filter orders optionally by `status` and slice `[offset : offset + limit]`."""
-        filtered_orders = list(self._orders.values())
+        """Return paginated orders filtered by optional `status` and total count."""
+        filtered = list(self._orders.values())
         if status is not None:
-            filtered_orders = [
-                order for order in filtered_orders if order.status == status
-            ]
-
-        total_count = len(filtered_orders)
-        paginated_orders = filtered_orders[offset : offset + limit]
-        return paginated_orders, total_count
+            filtered = [order for order in filtered if order.status == status]
+        return filtered[offset : offset + limit], len(filtered)
 
     def cancel_order(self, order_id: str) -> None:
-        """Cancel an eligible order or raise `InvalidOrderState` (`409`) if in transit."""
+        """Cancel an order unless `shipment_in_transit` is True (`409`)."""
         order = self.get_order(order_id)
         if order.shipment_in_transit:
             raise InvalidOrderState(
                 "Cannot cancel an order with a shipment in transit."
             )
         order.status = "CANCELLED"
+
+    def get_order_by_awb(self, awb: str) -> StoredOrder:
+        """Find an order matching `awb` or `order_id`, else raise `OrderNotFound`."""
+        for order in self._orders.values():
+            if order.awb == awb or order.order_id == awb:
+                return order
+        raise OrderNotFound(awb)
+
+    def reserve_webhook_event(self, event_id: str) -> bool:
+        """Record `event_id` once and return False if it was already processed."""
+        if event_id in self._processed_event_ids:
+            return False
+        self._processed_event_ids.add(event_id)
+        return True
+
+    def update_order_from_webhook(
+        self,
+        awb: str,
+        new_status: OrderStatus,
+    ) -> StoredOrder:
+        """Update order status from a verified webhook (`WebhookEvent` in `models.py`)."""
+        order = self.get_order_by_awb(awb)
+        order.status = new_status
+        order.shipment_in_transit = new_status in ("IN_TRANSIT", "OUT_FOR_DELIVERY")
+        return order

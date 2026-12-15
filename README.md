@@ -20,6 +20,7 @@ order-tracking-api-ashish/
 │       ├── models.py
 │       ├── repository.py
 │       ├── services.py
+        ├── webhooks.py
 ├── .env.example
 ├── .gitignore
 ├── pyproject.toml
@@ -437,6 +438,125 @@ Then create an order via `POST /v1/orders` (e.g. `ORD-1001`) before running this
 }
 ```
 
+
+#### F. `POST /v1/webhooks/courier` — Signed Courier Webhook Ingestion
+
+> Note: Webhooks authenticate with **`X-Signature`** (HMAC-SHA256 of exact raw request bytes), NOT `X-API-Key`.
+
+- **Success Input (Valid HMAC Signature + Valid `WebhookEvent` JSON):**
+  - **Header:** `X-Signature: sha256=<generated-hex-digest>`
+  - **Request Body:**
+
+```json
+{"event_id":"evt-1001","awb":"ORD-1001","status":"IN_TRANSIT","occurred_at":"2026-12-16T10:45:00Z"}
+```
+
+  - **Success Output — New Event (`202 Accepted`):**
+
+```json
+{
+  "accepted": true
+}
+```
+
+  - **Success Output — Replayed Same `event_id` (`202 Accepted`, safely deduplicated):**
+
+```json
+{
+  "accepted": true,
+  "duplicate": true
+}
+```
+
+- **Failed Input 1 (Missing or Tampered Signature):**
+  - **Header:** `X-Signature: sha256=invalidhex0000` (or omit `X-Signature` completely)
+  - **Error Output (`401 Unauthorized`):**
+
+```json
+{
+  "error": {
+    "code": "AUTHENTICATION_ERROR",
+    "message": "Invalid or missing webhook signature.",
+    "request_id": "req-a385933d4ed3"
+  }
+}
+```
+
+- **Failed Input 2 (Valid HMAC Signature, Invalid JSON Payload / Unsupported Status):**
+  - **Header:** Valid `X-Signature` computed for the invalid body below:
+  - **Request Body:**
+
+```json
+{"event_id":"","awb":"ORD-1001","status":"UNKNOWN_STATUS","occurred_at":""}
+```
+
+  - **Error Output (`422 Unprocessable Entity`):**
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Request validation failed",
+    "request_id": "req-7f5bcec138ea",
+    "details": [
+      {
+        "field": "event_id",
+        "issue": "String should have at least 1 character"
+      },
+      {
+        "field": "status",
+        "issue": "Input should be 'CREATED', 'CANCELLED', 'SHIPPED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED' or 'FAILED'"
+      }
+    ]
+  }
+}
+```
+
+##### How to Test HMAC Webhook Directly Inside Swagger UI (`/docs`)
+
+Because `POST /v1/webhooks/courier` computes HMAC-SHA256 over the **exact raw bytes** of the HTTP body (including whitespace and newlines), Swagger UI's Request Body text box and `$body` in PowerShell must match **byte-for-byte**:
+
+1. **Generate the exact `X-Signature` matching Swagger UI's pre-filled 2-space formatted body (PowerShell):**
+
+```powershell
+$secret = "replace-with-your-webhook-secret"
+$swaggerBody = @"
+{
+  "event_id": "evt-1001",
+  "awb": "ORD-1001",
+  "status": "IN_TRANSIT",
+  "occurred_at": "2026-12-16T10:45:00Z"
+}
+"@ -replace "`r`n", "`n"
+
+$bytes = [System.Text.Encoding]::UTF8.GetBytes($swaggerBody)
+$hmac = [System.Security.Cryptography.HMACSHA256]::new([System.Text.Encoding]::UTF8.GetBytes($secret))
+$hash = ($hmac.ComputeHash($bytes) | ForEach-Object { $_.ToString("x2") }) -join ""
+"sha256=$hash"
+```
+
+2. Open **`http://127.0.0.1:8000/docs`** -> expand **`POST /v1/webhooks/courier`** -> **Try it out**.
+3. Paste that generated `sha256=...` string into the **`X-Signature`** field.
+4. Keep the pre-filled **Request body** JSON as-is (or paste compact single-line JSON matching a compact `$body` hash) -> click **Execute**.
+   - First execution returns **`202 Accepted`**: `{"accepted": true}` (and updates `ORD-1001` to `IN_TRANSIT`).
+   - Clicking **Execute** a second time with the same `event_id` returns **`202 Accepted`**: `{"accepted": true, "duplicate": true}`.
+   - Changing `X-Signature` by 1 character returns **`401 Unauthorized`**.
+
+##### Quick Terminal Test Alternative (PowerShell)
+
+```powershell
+$secret = "replace-with-your-webhook-secret"
+$body = '{"event_id":"evt-1001","awb":"ORD-1001","status":"IN_TRANSIT","occurred_at":"2026-12-16T10:45:00Z"}'
+$bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+$hmac = [System.Security.Cryptography.HMACSHA256]::new([System.Text.Encoding]::UTF8.GetBytes($secret))
+$hash = ($hmac.ComputeHash($bytes) | ForEach-Object { $_.ToString("x2") }) -join ""
+$sig = "sha256=$hash"
+Write-Host "X-Signature:" $sig
+
+# Valid POST -> 202 Accepted
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/v1/webhooks/courier" `
+  -Headers @{ "X-Signature" = $sig } -ContentType "application/json" -Body $body
+```
 
 
 ## Timing Evidence & Blocking Trap Benchmark (M6 & M7)
