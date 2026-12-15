@@ -1,7 +1,7 @@
 """
-Milestone: M4 - Service Layer
+Milestone: M8 - Signed Webhooks and Background Processing
 Author: Ashish Srivastava
-Date: 2026-12-13
+Date: 2026-12-15
 
 Provides `OrderService` as the business-logic facade between FastAPI route
 handlers (`main.py`) and data persistence (`InMemoryOrderRepository`).
@@ -54,3 +54,7 @@ class OrderService:
     def cancel_order(self, order_id: str) -> None:
         """Cancel an eligible order using repository domain rules."""
         self.repository.cancel_order(order_id)
+
+    def reserve_webhook_event(self, event_id: str) -> bool:
+        """Reserve an inbound webhook `event_id` so duplicate deliveries are skipped."""
+        return self.repository.reserve_webhook_event(event_id)

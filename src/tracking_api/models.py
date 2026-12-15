@@ -1,7 +1,7 @@
 """
-Milestone: M3 - Order Endpoints
+Milestone: M8 - Signed Webhooks and Background Processing
 Author: Ashish Srivastava
-Date: 2026-12-12
+Date: 2026-12-15
 
 Defines all request, response, tracking, and webhook Pydantic schemas (`OrderCreate`,
 `OrderSummary`, `OrderResponse`, `TrackingResponse`, `WebhookEvent`).
@@ -178,3 +178,20 @@ class TrackingResponse(BaseModel):
     # Uses `TrackingError` model defined above in `models.py`.
     errors: list[TrackingError]
     partial: bool
+
+
+class WebhookEvent(BaseModel):
+    """Pydantic schema validating signed courier payloads at `POST /v1/webhooks/courier`.
+
+      - Validates non-empty `event_id` (for idempotency), `awb` identifier,
+    `status` (`OrderStatus` from `models.py`), and `occurred_at` timestamp.
+
+
+      - Ensures webhook updates only carry valid `OrderStatus` values matching
+    `OrderSummary` and `OrderResponse`, preventing downstream serialization errors.
+    """
+
+    event_id: str = Field(min_length=1)
+    awb: str = Field(min_length=1)
+    status: OrderStatus
+    occurred_at: str = Field(min_length=1)

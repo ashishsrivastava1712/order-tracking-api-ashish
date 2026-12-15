@@ -1,10 +1,10 @@
 """
-Milestone: M6 - Async Courier Fan-out
+Milestone: M8 - Signed Webhooks and Background Processing
 Author: Ashish Srivastava
-Date: 2026-12-14
+Date: 2026-12-15
 
-Composes order endpoints, `lifespan`-managed HTTP pooling (`httpx.AsyncClient`),
-and `/v1/orders/{order_id}/tracking` calling `CourierGateway` (`couriers.py`).
+Brings together API-key protected `/v1/orders*` routes (`router`), multi-courier
+tracking, and HMAC-authenticated webhook ingestion (`app`) with `BackgroundTasks`.
 """
 
 from collections.abc import AsyncIterator
@@ -12,30 +12,41 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends, FastAPI, Query, Response, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    Header,
+    Query,
+    Request,
+    Response,
+    status,
+)
 
 from tracking_api.couriers import CourierGateway
-from tracking_api.deps import get_http_client, get_order_service, verify_api_key
+from tracking_api.deps import (
+    get_http_client,
+    get_order_service,
+    get_repository,
+    verify_api_key,
+)
 from tracking_api.errors import register_exception_handlers
 from tracking_api.models import (
     OrderCreate,
     OrderResponse,
     OrderSummary,
     TrackingResponse,
+    WebhookEvent,
 )
-from tracking_api.repository import StoredOrder
+from tracking_api.repository import InMemoryOrderRepository, StoredOrder
 from tracking_api.services import OrderService
+from tracking_api.webhooks import process_webhook_event, read_verified_webhook_event
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-    """Manage startup and shutdown of one shared `httpx.AsyncClient` pool.
-
-    `lifespan` creates one pooled `httpx.AsyncClient` at startup and closes sockets at shutdown instead of reopening TCP/TLS connections per request:
-    - Creating a new `AsyncClient` per HTTP request wastes TCP/TLS handshakes and
-      risks socket exhaustion. `lifespan` initializes one connection pool when the
-      server boots, `yield` serves requests, and cleanup closes sockets at shutdown.
-    """
+    """Manage startup and graceful teardown of the shared `httpx.AsyncClient` pool."""
     async with httpx.AsyncClient() as client:
         application.state.http_client = client
         yield
@@ -57,7 +68,7 @@ router = APIRouter(
 
 
 def build_order_response(stored_order: StoredOrder) -> OrderResponse:
-    """Convert internal `StoredOrder` dataclass into public `OrderResponse` (`models.py`)."""
+    """Convert internal `StoredOrder` record into public `OrderResponse` (`models.py`)."""
     return OrderResponse(
         order_id=stored_order.order_id,
         **stored_order.order.model_dump(),
@@ -68,7 +79,7 @@ def build_order_response(stored_order: StoredOrder) -> OrderResponse:
 
 @app.get("/health")
 async def health_check() -> dict[str, str]:
-    """Public liveness check returning status and API version."""
+    """Public liveness check returning service health and API version."""
     return {"status": "ok", "version": "0.1.0"}
 
 
@@ -82,7 +93,7 @@ async def create_order(
     response: Response,
     service: Annotated[OrderService, Depends(get_order_service)],
 ) -> OrderSummary:
-    """Create a new order validated via `OrderCreate` (`models.py`) -> `OrderSummary`."""
+    """Create an order (`OrderCreate` -> `OrderSummary` in `models.py`)."""
     stored_order = service.create_order(order)
     response.headers["Location"] = f"/v1/orders/{stored_order.order_id}"
     return OrderSummary(
@@ -100,7 +111,7 @@ async def get_order(
     order_id: str,
     service: Annotated[OrderService, Depends(get_order_service)],
 ) -> OrderResponse:
-    """Return full order details shaped by `OrderResponse` (`models.py`)."""
+    """Retrieve complete order details shaped by `OrderResponse` (`models.py`)."""
     stored_order = service.get_order(order_id)
     return build_order_response(stored_order)
 
@@ -116,7 +127,7 @@ async def list_orders(
     limit: Annotated[int, Query(ge=1, le=100)] = 10,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[OrderSummary]:
-    """List orders as `OrderSummary` (`models.py`) items with `X-Total-Count`."""
+    """List orders as `OrderSummary` (`models.py`) items with pagination headers."""
     orders, total_count = service.list_orders(
         status=status_filter,
         limit=limit,
@@ -153,25 +164,61 @@ async def get_order_tracking(
     service: Annotated[OrderService, Depends(get_order_service)],
     client: Annotated[httpx.AsyncClient, Depends(get_http_client)],
 ) -> TrackingResponse:
-    """Fan out concurrent courier tracking lookups returning `TrackingResponse` (`models.py`).
-
-    Parameters:
-    - `order_id`: Order path parameter verified first via `service.get_order(...)`.
-    - `response`: FastAPI `Response` receiving `X-Partial-Result` (`"true"`/`"false"`).
-    - `service`: Injected `OrderService` validating order existence (`404` if missing).
-    - `client`: Shared `httpx.AsyncClient` resolved from `Depends(get_http_client)`.
-
-    `await` yields control cleanly while `CourierGateway` runs all three courier GET calls concurrently via `asyncio.gather`:
-    - `await gateway.get_tracking(order_id)` suspends only this coroutine while
-      the three courier GET calls execute in parallel via `asyncio.gather`, freeing
-      the event loop to handle concurrent requests seamlessly.
-    """
+    """Fan out concurrent async courier lookups returning `TrackingResponse` (`models.py`)."""
     service.get_order(order_id)
     gateway = CourierGateway(client)
+    # `await` yields control while all courier HTTP GET requests run concurrently.
     tracking_data = await gateway.get_tracking(order_id)
 
     response.headers["X-Partial-Result"] = str(tracking_data["partial"]).lower()
     return TrackingResponse(order_id=order_id, **tracking_data)
+
+
+@app.post(
+    "/v1/webhooks/courier",
+    status_code=status.HTTP_202_ACCEPTED,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": WebhookEvent.model_json_schema(),
+                    "example": {
+                        "event_id": "evt-1001",
+                        "awb": "ORD-1001",
+                        "status": "IN_TRANSIT",
+                        "occurred_at": "2026-12-16T10:45:00Z",
+                    },
+                }
+            },
+        }
+    },
+)
+async def receive_courier_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    service: Annotated[OrderService, Depends(get_order_service)],
+    repository: Annotated[InMemoryOrderRepository, Depends(get_repository)],
+    x_signature: Annotated[str | None, Header(alias="X-Signature")] = None,
+) -> dict[str, bool]:
+    """Verify HMAC-SHA256 courier webhooks, enforce idempotency, and queue work.
+
+    Registered on `app` outside `router` because webhooks use `X-Signature`
+    instead of `X-API-Key`. `openapi_extra` and `Header(alias="X-Signature")`
+    expose the complete JSON request body and header inputs inside Swagger UI
+    (`/docs`), while `read_verified_webhook_event(...)` still verifies the HMAC
+    against exact raw request bytes before Pydantic parsing runs (`401` before `422`).
+    """
+    event, _raw_body = await read_verified_webhook_event(
+        request,
+        signature_header=x_signature,
+    )
+
+    if not service.reserve_webhook_event(event.event_id):
+        return {"accepted": True, "duplicate": True}
+
+    background_tasks.add_task(process_webhook_event, event, repository)
+    return {"accepted": True}
 
 
 app.include_router(router)
