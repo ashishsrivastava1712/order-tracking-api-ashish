@@ -1,30 +1,37 @@
 # Unified Order Tracking API
 
-A FastAPI-based internal service providing unified order tracking across SwiftKart, BluePost, and DashLine.
+A FastAPI-based service providing unified order tracking across SwiftKart, BluePost, and DashLine.
+
+## Project Overview
+
+Implements milestones **M1–M8 and M10**: order management, strict Pydantic validation, domain exceptions, async courier fan-out, fake couriers + blocking demo, HMAC signed webhooks, request ID tracing middleware, readiness probing, and Docker support.
 
 ## Project Structure
 
 ```text
 order-tracking-api-ashish/
-├── fake_couriers/
-│   └── app.py
-├── src/
-│   └── tracking_api/
-│       ├── __init__.py
-│       ├── blocking_demo.py
-│       ├── config.py
-│       ├── couriers.py
-│       ├── deps.py
-│       ├── errors.py
-│       ├── main.py
-│       ├── models.py
-│       ├── repository.py
-│       ├── services.py
-        ├── webhooks.py
+├── Dockerfile
+├── .dockerignore
 ├── .env.example
 ├── .gitignore
 ├── pyproject.toml
-└── README.md
+├── README.md
+├── fake_couriers/
+│   └── app.py
+└── src/
+    └── tracking_api/
+        ├── __init__.py
+        ├── blocking_demo.py
+        ├── config.py
+        ├── couriers.py
+        ├── deps.py
+        ├── errors.py
+        ├── main.py
+        ├── middleware.py
+        ├── models.py
+        ├── repository.py
+        ├── services.py
+        └── webhooks.py
 ```
 
 ## Setup Instructions
@@ -590,6 +597,13 @@ Measured local Windows results (`5` concurrent tracking requests across SwiftKar
 | A. Direct sync client inside `async def` | Blocks event loop thread; `/health` spikes | Never use sync I/O inside `async def` |
 | B. Sync client via `asyncio.to_thread()` | Offloads blocking I/O to worker threadpool | Acceptable for legacy sync SDKs |
 | C. Native `httpx.AsyncClient` + `asyncio.gather` | Non-blocking concurrent socket I/O (`2.824s`) | Production pattern used in M6 |
+
+
+## Request Tracing & Docker (M10)
+
+- `RequestContextMiddleware` attaches `X-Request-ID` and `X-Process-Time-ms` on every response.
+- Readiness check: `GET /ready` verifies `http_client` and `repository`.
+- Container build: `docker build -t order-tracking-api-ashish .`
 
 ## Code Quality Checks
 
