@@ -15,19 +15,29 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sys
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
 from fastapi import FastAPI
 
+# Use Project 1's synchronous `requests` client (`FastShipClient`) directly or via
+# the sibling `courier-client-ashishs/src` folder when not installed in `.venv`.
+_P1_SRC = Path(__file__).resolve().parents[3] / "courier-client-ashishs" / "src"
+if _P1_SRC.exists() and str(_P1_SRC) not in sys.path:
+    sys.path.insert(0, str(_P1_SRC))
+
+from courier_client.client import FastShipClient
+
 # 1. Three fake courier server URLs started manually in separate terminals.
 COURIER_URLS = {
-    "swiftkart": "http://localhost:8001",
-    "bluepost": "http://localhost:8002",
-    "dashline": "http://localhost:8003",
+    "swiftkart": "http://127.0.0.1:8001",
+    "bluepost": "http://127.0.0.1:8002",
+    "dashline": "http://127.0.0.1:8003",
 }
 
 
@@ -45,12 +55,11 @@ def percentile(values: list[float], p: float) -> float:
     return ordered[lower] * (1 - weight) + ordered[upper] * weight
 
 
-# 2. Synchronous tracking fetch (blocks the thread until HTTP response arrives).
+# 2. Synchronous tracking fetch using Project 1's synchronous `requests` client.
 def fetch_tracking_sync(courier: str, base_url: str, order_id: str) -> dict[str, Any]:
-    """Call a fake courier synchronously using `httpx.Client`."""
-    with httpx.Client(timeout=10.0) as sync_client:
-        response = sync_client.get(f"{base_url}/tracking/{order_id}")
-        response.raise_for_status()
+    """Call a fake courier synchronously using Project 1's `FastShipClient`."""
+    with FastShipClient(token="demo-token", base_url=base_url, timeout=10.0) as client:
+        response = client._request("GET", f"/tracking/{order_id}")
         data: dict[str, Any] = response.json()
         return {"courier": courier, **data}
 
@@ -133,8 +142,11 @@ async def measure_health_latency(
     async with httpx.AsyncClient(timeout=10.0) as client:
         while not stop_event.is_set():
             start = time.perf_counter()
-            await client.get(f"{base_url}/health")
-            latencies.append((time.perf_counter() - start) * 1000)
+            try:
+                await client.get(f"{base_url}/health")
+                latencies.append((time.perf_counter() - start) * 1000)
+            except httpx.HTTPError:
+                latencies.append((time.perf_counter() - start) * 1000)
             await asyncio.sleep(0.05)
     return latencies
 
@@ -153,12 +165,12 @@ async def run_benchmark(
     for label, route_prefix in approaches:
         stop_event = asyncio.Event()
         health_task = asyncio.create_task(measure_health_latency(demo_url, stop_event))
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=180.0) as client:
             tasks = [
                 client.get(f"{route_prefix}/ORD-{1000 + i}")
                 for i in range(request_count)
             ]
-            await asyncio.gather(*tasks)
+            await asyncio.gather(*tasks, return_exceptions=True)
         stop_event.set()
         latencies = await health_task
         print(f"{label:<12}: /health p95 = {percentile(latencies, 95):.1f} ms")
