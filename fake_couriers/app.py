@@ -11,6 +11,7 @@ blocking-trap tests never depend on real external courier servers.
 import asyncio
 import os
 import random
+from typing import Any
 
 from fastapi import FastAPI, HTTPException
 
@@ -49,4 +50,25 @@ async def tracking(order_id: str) -> dict[str, str]:
         "courier": COURIER_NAME,
         "status": "IN_TRANSIT",
         "last_update": "2026-11-22T09:30:00Z",
+    }
+
+
+@app.post("/shipments", status_code=201)
+async def create_shipment(payload: dict[str, Any]) -> dict[str, str]:
+    """Simulate booking a shipment with this courier partner (`POST /shipments`)."""
+    if DELAY_SECONDS > 0:
+        await asyncio.sleep(DELAY_SECONDS)
+
+    if FAILURE_RATE > 0 and random.random() < FAILURE_RATE:
+        raise HTTPException(
+            status_code=503,
+            detail=f"{COURIER_NAME} temporarily unavailable",
+        )
+
+    order_id = str(payload.get("order_id", "ORD-0000"))
+    return {
+        "courier": COURIER_NAME,
+        "order_id": order_id,
+        "awb": f"{COURIER_NAME.upper()}-{order_id}",
+        "status": "SHIPPED",
     }

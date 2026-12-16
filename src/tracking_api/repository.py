@@ -85,6 +85,23 @@ class InMemoryOrderRepository:
             )
         order.status = "CANCELLED"
 
+    def ensure_bookable(self, order_id: str) -> StoredOrder:
+        """Check that `order_id` exists (`404`) and is still in `CREATED` state (`409`)."""
+        order = self.get_order(order_id)
+        if order.status != "CREATED" or order.shipment_in_transit:
+            raise InvalidOrderState(
+                f"Cannot book shipment for order in status {order.status}."
+            )
+        return order
+
+    def mark_shipped(self, order_id: str, awb: str) -> StoredOrder:
+        """Attach courier `awb`, mark status `SHIPPED`, and lock against cancellation."""
+        order = self.get_order(order_id)
+        order.awb = awb
+        order.status = "SHIPPED"
+        order.shipment_in_transit = True
+        return order
+
     def get_order_by_awb(self, awb: str) -> StoredOrder:
         """Find an order matching `awb` or `order_id`, else raise `OrderNotFound`."""
         for order in self._orders.values():
